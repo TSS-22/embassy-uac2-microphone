@@ -229,25 +229,18 @@ impl<'d, const N: usize> State<'d, N> {
     }
 }
 
-/// USB Audio Class 2.0 Microphone: line in with implicit feedback.
+/// USB Audio Class 2.0 Microphone.
 pub struct Microphone<'d, D: Driver<'d>, const N: usize> {
-    /// Line out stream: the isochronous OUT endpoint the host streams audio to.
-    ///
-    /// Read it with a buffer of the endpoint's max packet size, so that each read returns one
-    /// packet.
-    pub line_out: D::EndpointOut,
     /// Line in stream: the isochronous IN endpoint that streams audio to the host. Write one
     /// packet per transfer: the frames captured since the previous one.
     pub line_in: D::EndpointIn,
-    /// Line out's explicit feedback endpoint.
-    pub feedback: Feedback<'d, D>,
     /// The AudioControl interrupt endpoint, if [`Config::interrupt_endpoint`] is set.
     pub interrupt: Option<Interrupt<'d, D, N>>,
     /// Control monitor.
     pub control_monitor: ControlMonitor<'d, N>,
 }
 // TODO: Implement check that interrupt_endpoint must be false if there are no featur_units
-impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
+impl<'d, D: Driver<'d>, const N: usize> Microphone<'d, D, N> {
     /// Creates a new [`IoBox`] function.
     ///
     /// # Panics
@@ -261,12 +254,8 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
         let Config {
             sample_rates_hz,
             sample_width,
-            line_out_channels,
             line_in_channels,
-            line_out_feature_unit,
             line_in_feature_unit,
-            line_out_volume_range,
-            line_in_volume_range,
             interrupt_endpoint,
         } = config;
 
@@ -276,38 +265,32 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
         );
         let speed = builder.max_speed();
         let max_rate_hz = sample_rates_hz.iter().copied().max().unwrap_or(0);
-        for (channels, feature_unit) in [
-            (line_out_channels, &line_out_feature_unit),
-            (line_in_channels, &line_in_feature_unit),
-        ] {
-            assert!(channels.count() > 0, "at least one channel");
-            assert!(
-                max_packet_size(speed, max_rate_hz, sample_width, channels.count()) <= max_iso_packet_size(speed),
-                "the channels don't fit an isochronous packet at the highest rate"
-            );
-            assert!(
-                feature_unit.is_empty() || feature_unit.len() == channels.count() + 1,
-                "a feature unit must be empty or contain the master and every audio channel"
-            );
-            assert!(
-                feature_unit_len(feature_unit.len()) <= MAX_DESCRIPTOR_BODY,
-                "at most 62 feature unit entries"
-            );
-            assert!(
-                feature_unit
-                    .iter()
-                    .all(|controls| FeatureUnitControls::all().contains(*controls)),
-                "unsupported Feature Unit controls"
-            );
-        }
-        for range in [line_out_volume_range, line_in_volume_range] {
-            assert!(
-                range.min_db < range.max_db && range.res_db > 0,
-                "a volume range needs min < max and a positive step"
-            );
-        }
-        let line_out_max_packet_size =
-            max_packet_size(speed, max_rate_hz, sample_width, line_out_channels.count()) as u16;
+
+        assert!(line_in_channels.count() > 0, "at least one channel");
+        assert!(
+            max_packet_size(speed, max_rate_hz, sample_width, line_in_channels.count()) <= max_iso_packet_size(speed),
+            "the channels don't fit an isochronous packet at the highest rate"
+        );
+        assert!(
+            line_in_feature_unit.is_empty() || line_in_feature_unit.len() == line_in_channels.count() + 1,
+            "a feature unit must be empty or contain the master and every audio channel"
+        );
+        assert!(
+            feature_unit_len(line_in_feature_unit.len()) <= MAX_DESCRIPTOR_BODY,
+            "at most 62 feature unit entries"
+        );
+        assert!(
+            line_in_feature_unit
+                .iter()
+                .all(|controls| FeatureUnitControls::all().contains(*controls)),
+            "unsupported Feature Unit controls"
+        );
+        assert!(
+            !(line_in_feature_unit.is_empty() && interrupt_endpoint),
+            "interrupt_endpoint requires at least 1 feature unit"
+        );
+        
+        
         let line_in_max_packet_size =
             max_packet_size(speed, max_rate_hz, sample_width, line_in_channels.count()) as u16;
         assert!(
@@ -347,21 +330,9 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
             0x00,       // iClockSelector
         ];
 
-        let out_has_fu = !line_out_feature_unit.is_empty();
         let in_has_fu = !line_in_feature_unit.is_empty();
 
-        let out_input_terminal = input_terminal(OUT_INPUT_TERMINAL_ID, TerminalType::UsbStreaming, line_out_channels);
-        let out_feature_unit = feature_unit(OUT_FEATURE_UNIT_ID, OUT_INPUT_TERMINAL_ID, &line_out_feature_unit);
-        let out_output_terminal = output_terminal(
-            OUT_OUTPUT_TERMINAL_ID,
-            TerminalType::ExtLineConnector,
-            if out_has_fu {
-                OUT_FEATURE_UNIT_ID
-            } else {
-                OUT_INPUT_TERMINAL_ID
-            },
-        );
-        let in_input_terminal = input_terminal(IN_INPUT_TERMINAL_ID, TerminalType::ExtLineConnector, line_in_channels);
+        let in_input_terminal = input_terminal(IN_INPUT_TERMINAL_ID, TerminalType::InMicrophone, line_in_channels);
         let in_feature_unit = feature_unit(IN_FEATURE_UNIT_ID, IN_INPUT_TERMINAL_ID, &line_in_feature_unit);
         let in_output_terminal = output_terminal(
             IN_OUTPUT_TERMINAL_ID,
@@ -376,11 +347,6 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
         let mut entities: Vec<&[u8], 8> = Vec::new();
         let _ = entities.push(&clock_source);
         let _ = entities.push(&clock_selector);
-        let _ = entities.push(&out_input_terminal);
-        if out_has_fu {
-            let _ = entities.push(&out_feature_unit);
-        }
-        let _ = entities.push(&out_output_terminal);
         let _ = entities.push(&in_input_terminal);
         if in_has_fu {
             let _ = entities.push(&in_feature_unit);
@@ -396,7 +362,7 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
                 ac_descriptor::HEADER,
                 ADC_VERSION as u8,
                 (ADC_VERSION >> 8) as u8,
-                function_category::IO_BOX,
+                function_category::MICROPHONE,
                 total_len as u8,
                 (total_len >> 8) as u8,
                 0x00, // bmControls
@@ -407,66 +373,6 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
         }
         let interrupt_ep = interrupt_endpoint
             .then(|| alt.endpoint_interrupt_in(None, INTERRUPT_MESSAGE_LEN as u16, INTERRUPT_INTERVAL_MS));
-
-        let mut out_iface = func.interface();
-        out_iface.alt_setting(
-            interface::AUDIO,
-            interface::subclass::AUDIOSTREAMING,
-            interface::protocol::IP_VERSION_02_00,
-            None,
-        );
-        let mut out_alt = out_iface.alt_setting(
-            interface::AUDIO,
-            interface::subclass::AUDIOSTREAMING,
-            interface::protocol::IP_VERSION_02_00,
-            None,
-        );
-        out_alt.descriptor(
-            descriptor_type::CS_INTERFACE,
-            &as_general(OUT_INPUT_TERMINAL_ID, line_out_channels),
-        );
-        out_alt.descriptor(descriptor_type::CS_INTERFACE, &format_type_i(sample_width));
-
-        // Every frame or microframe.
-        let out_ep = out_alt.alloc_endpoint_out(
-            EndpointType::Isochronous,
-            None,
-            line_out_max_packet_size,
-            EndpointInterval::NONE,
-            EndpointOptions::new(),
-        );
-        // Allocated before the feedback endpoint, so that drivers allocating in order don't
-        // give the feedback endpoint line out's endpoint number.
-        let in_ep = out_alt.alloc_endpoint_in(
-            EndpointType::Isochronous,
-            None,
-            line_in_max_packet_size,
-            EndpointInterval::NONE,
-            EndpointOptions::new(),
-        );
-
-        out_alt.endpoint_descriptor(
-            &out_ep.info(),
-            SynchronizationType::Asynchronous,
-            UsageType::DataEndpoint,
-            &[],
-        );
-        out_alt.descriptor(descriptor_type::CS_ENDPOINT, &iso_data_endpoint());
-
-        let feedback_ep = out_alt.alloc_endpoint_in(
-            EndpointType::Isochronous,
-            None,
-            feedback_len(speed) as u16,
-            EndpointInterval::from_ms(1),
-            EndpointOptions::new(),
-        );
-        out_alt.endpoint_descriptor(
-            &feedback_ep.info(),
-            SynchronizationType::NoSynchronization,
-            UsageType::FeedbackEndpoint,
-            &[],
-        );
-
         let mut in_iface = func.interface();
         in_iface.alt_setting(
             interface::AUDIO,
@@ -480,6 +386,14 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
             interface::protocol::IP_VERSION_02_00,
             None,
         );
+        let in_ep = in_alt.alloc_endpoint_in(
+            EndpointType::Isochronous,
+            None,
+            line_in_max_packet_size,
+            EndpointInterval::NONE,
+            EndpointOptions::new(),
+        );
+        // Descriptors
         in_alt.descriptor(
             descriptor_type::CS_INTERFACE,
             &as_general(IN_OUTPUT_TERMINAL_ID, line_in_channels),
@@ -492,25 +406,11 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
             &[],
         );
         in_alt.descriptor(descriptor_type::CS_ENDPOINT, &iso_data_endpoint());
-
+        
         drop(func);
 
         let shared = &mut state.shared;
-        shared.line_out_controls = line_out_feature_unit;
         shared.line_in_controls = line_in_feature_unit;
-        shared.line_out_volume_range = line_out_volume_range;
-        shared.line_in_volume_range = line_in_volume_range;
-        for (settings, range) in [
-            (&shared.line_out_settings, line_out_volume_range),
-            (&shared.line_in_settings, line_in_volume_range),
-        ] {
-            settings.lock(|x| {
-                *x.borrow_mut() = AudioSettings {
-                    muted: [false; N],
-                    volume_8q8_db: [range.initial_8q8(); N],
-                }
-            });
-        }
         shared.sample_rates_hz = sample_rates_hz;
         shared.sample_rate_hz.store(sample_rates_hz[0], Ordering::Relaxed);
 
@@ -521,9 +421,7 @@ impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
         builder.handler(state.control.as_mut().unwrap());
 
         Self {
-            line_out: out_ep,
             line_in: in_ep,
-            feedback: Feedback::new(feedback_ep, speed),
             interrupt: interrupt_ep.map(|ep| Interrupt {
                 ep,
                 shared: &state.shared,

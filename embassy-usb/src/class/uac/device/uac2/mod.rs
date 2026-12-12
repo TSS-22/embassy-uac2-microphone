@@ -5,6 +5,7 @@
 //!   audio function, with explicit feedback, for high-speed devices
 
 pub mod io_box;
+pub mod microphone;
 
 use super::Channel;
 
