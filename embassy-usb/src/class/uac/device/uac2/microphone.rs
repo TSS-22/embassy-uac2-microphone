@@ -102,9 +102,9 @@ const CONTROL_RO: u8 = 0b01;
 const CONTROL_RW: u8 = 0b11;
 
 
-/// bInterval of the optional interrupt endpoint, in milliseconds.
+/// bInterval, 4.8.2.1, of the optional interrupt endpoint, in milliseconds.
 const INTERRUPT_INTERVAL_MS: u8 = 4;
-/// An interrupt data message: bInfo, bAttribute, wValue, wIndex.
+/// An interrupt data message: bInfo, bAttribute, wValue, wIndex. (6.1, 3rd paragraph)
 const INTERRUPT_MESSAGE_LEN: usize = 6;
 
 const MAX_SAMPLE_RATE_COUNT: usize = 10;
@@ -170,103 +170,52 @@ pub const fn max_packet_size(
     (max_rate_hz.div_ceil(packet_rate_hz(speed)) as usize + 1) * sample_width as usize * channels
 }
 
-/// The volume range a Feature Unit advertises, in whole dB.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub struct VolumeRange {
-    /// Lowest volume.
-    pub min_db: i8,
-    /// Highest volume.
-    pub max_db: i8,
-    /// Step between settings.
-    pub res_db: i8,
-}
 
-impl VolumeRange {
-    /// -100 dB to 0 dB in steps of 1 dB.
-    pub const DEFAULT: Self = Self {
-        min_db: -100,
-        max_db: 0,
-        res_db: 1,
-    };
-}
-
-impl Default for VolumeRange {
-    fn default() -> Self {
-        Self::DEFAULT
-    }
-}
-
-impl VolumeRange {
-    fn contains_8q8(&self, volume: i16) -> bool {
-        (self.min_db as i16 * VOLUME_STEPS_PER_DB..=self.max_db as i16 * VOLUME_STEPS_PER_DB).contains(&volume)
-    }
-
-    /// The setting nearest to 0 dB, used until the host or the device sets one.
-    fn initial_8q8(&self) -> i16 {
-        0i16.clamp(self.min_db as i16, self.max_db as i16) * VOLUME_STEPS_PER_DB
-    }
-}
 
 /// Returns the control selector, the high byte of `wValue`, as defined in `uac2_codes`.
 fn selector(req: &Request) -> u16 {
     req.value & 0xFF00
 }
 
-/// I/O box stream settings and optional host controls.
+/// Microphone stream settings and optional host controls.
 #[derive(Clone)]
 pub struct Config<'d, const N: usize> {
-    /// Supported sample rates in Hz, shared by both directions: one to ten discrete values, in
+    /// Supported sample rates in Hz: one to ten discrete values, in
     /// any order. The first is reported before the host selects a rate.
     pub sample_rates_hz: &'d [u32],
-    /// The audio sample resolution of both streams.
+    /// The audio sample resolution of the audio acquisition stream(s).
     pub sample_width: SampleWidth,
-    /// Line out channels.
-    pub line_out_channels: Channels<'d>,
-    /// Line in channels.
+    /// Line in microphone channels.
     pub line_in_channels: Channels<'d>,
-    /// Controls the USB host can change on each line out channel.
-    ///
     /// Use `heapless::Vec::new()` to omit the Feature Unit. Otherwise, provide one entry more
     /// than there are channels: the master first, then each channel in stream order. Use
     /// [`FeatureUnitControls::empty`] for no controls on a channel. At most 62 entries (the
     /// descriptor's length is a byte).
-    pub line_out_feature_unit: Vec<FeatureUnitControls, N, u8>,
     /// Controls the USB host can change on each line in channel, as
     /// [`Self::line_out_feature_unit`].
     pub line_in_feature_unit: Vec<FeatureUnitControls, N, u8>,
-    /// The volume range of the line out Feature Unit.
-    pub line_out_volume_range: VolumeRange,
-    /// The volume range of the line in Feature Unit.
-    pub line_in_volume_range: VolumeRange,
-    /// Add an AudioControl interrupt endpoint, so the host learns about volume and mute
-    /// changes the device makes itself ([`ControlMonitor::set_line_out_volume`]).
+    /// Add an AudioControl interrupt endpoint
     pub interrupt_endpoint: bool,
 }
 
 impl<'d, const N: usize> Config<'d, N> {
-    /// Creates an I/O box configuration without Feature Units.
+    /// Creates a Microphone configuration without Feature Unit.
     pub const fn new(
         sample_rates_hz: &'d [u32],
         sample_width: SampleWidth,
-        line_out_channels: Channels<'d>,
         line_in_channels: Channels<'d>,
     ) -> Self {
         Self {
             sample_rates_hz,
             sample_width,
-            line_out_channels,
             line_in_channels,
-            line_out_feature_unit: Vec::new(),
             line_in_feature_unit: Vec::new(),
-            line_out_volume_range: VolumeRange::DEFAULT,
-            line_in_volume_range: VolumeRange::DEFAULT,
             interrupt_endpoint: false,
         }
     }
 }
 
-/// Internal state for the I/O box.
+/// Internal state for the Microphone.
 #[derive(Default)]
 pub struct State<'d, const N: usize> {
     control: Option<Control<'d, N>>,
@@ -280,8 +229,8 @@ impl<'d, const N: usize> State<'d, N> {
     }
 }
 
-/// USB Audio Class 2.0 I/O box: line out + line in with explicit feedback.
-pub struct IoBox<'d, D: Driver<'d>, const N: usize> {
+/// USB Audio Class 2.0 Microphone: line in with implicit feedback.
+pub struct Microphone<'d, D: Driver<'d>, const N: usize> {
     /// Line out stream: the isochronous OUT endpoint the host streams audio to.
     ///
     /// Read it with a buffer of the endpoint's max packet size, so that each read returns one
@@ -297,7 +246,7 @@ pub struct IoBox<'d, D: Driver<'d>, const N: usize> {
     /// Control monitor.
     pub control_monitor: ControlMonitor<'d, N>,
 }
-
+// TODO: Implement check that interrupt_endpoint must be false if there are no featur_units
 impl<'d, D: Driver<'d>, const N: usize> IoBox<'d, D, N> {
     /// Creates a new [`IoBox`] function.
     ///
